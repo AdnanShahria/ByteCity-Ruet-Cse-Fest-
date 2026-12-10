@@ -244,6 +244,8 @@ async function callGroqCompile(
 
   if (model.startsWith("openai/gpt-oss")) {
     payload["reasoning_effort"] = "low";
+  } else if (model.startsWith("qwen/")) {
+    payload["reasoning_effort"] = "none";
   }
 
   const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -326,8 +328,8 @@ async function compileSingleRule(
     throw new CompilationFailedError("GROQ_API_KEY is not configured");
   }
 
-  const primary = opts.primaryModel || "openai/gpt-oss-120b";
-  const fallback = opts.fallbackModel || "llama-3.3-70b-versatile";
+  const primary = opts.primaryModel || "openai/gpt-oss-20b";
+  const fallback = opts.fallbackModel || "openai/gpt-oss-120b";
 
   let lastErr: string | null = null;
   try {
