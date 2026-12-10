@@ -1,8 +1,8 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "night-watch",
+  "name": "bytecity-ruet-cse-fest",
   "main": "src/index.ts",
-  "compatibility_date": "2026-12-08",
+  "compatibility_date": "2026-12-01",
   "observability": {
     "enabled": true,
     "traces": {

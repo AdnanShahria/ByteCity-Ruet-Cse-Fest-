@@ -65,6 +65,7 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
 
   // Volatile ordering/concurrency coordinators (reset cleanly on DO wakeup)
   private pendingBySeq = new Map<number, PendingSlot>();
+  private inFlightBySeq = new Map<number, PendingSlot>();
   private gapTimer: ReturnType<typeof setTimeout> | null = null;
   private gapTimerForSeq: number | null = null;
   private processChain: Promise<void> = Promise.resolve();
@@ -302,7 +303,7 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
       this.clearGapTimer();
       return;
     }
-    if (this.pendingBySeq.has(this.nextSeq)) {
+    if (this.pendingBySeq.has(this.nextSeq) || this.inFlightBySeq.has(this.nextSeq)) {
       this.clearGapTimer();
       return;
     }
@@ -354,10 +355,15 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
     while (this.pendingBySeq.has(this.nextSeq)) {
       const slot = this.pendingBySeq.get(this.nextSeq)!;
       this.pendingBySeq.delete(this.nextSeq);
+      this.inFlightBySeq.set(slot.seq, slot);
       this.clearGapTimer();
 
-      const result = await this.executeSlotInTurn(slot);
-      slot.resolve(result);
+      try {
+        const result = await this.executeSlotInTurn(slot);
+        slot.resolve(result);
+      } finally {
+        this.inFlightBySeq.delete(slot.seq);
+      }
     }
     this.ensureGapTimer();
   }
@@ -497,7 +503,7 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
     }
 
     if (event.seq !== 1) {
-      return errResult(400, "UNKNOWN_SESSION");
+      return errResult(400, "INVALID_FIELD");
     }
 
     const promise = (async (): Promise<DecideHttpResult> => {
@@ -612,13 +618,7 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
       return errResult(400, "UNKNOWN_SESSION");
     }
 
-    // Account check (400 does not consume seq or mutate state)
-    const accErr = validateAccountMembership(event, this.accountIds);
-    if (accErr) {
-      return errResult(400, accErr);
-    }
-
-    // Check already processed responses (Idempotency / PAYLOAD_MISMATCH)
+    // 1. Check already processed responses FIRST (so tampered fields on an existing seq return 409 PAYLOAD_MISMATCH)
     const existing = this.responses.get(event.seq);
     if (existing) {
       return existing.canonicalPayload === canonicalPayload
@@ -626,12 +626,27 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
         : errResult(409, "PAYLOAD_MISMATCH");
     }
 
-    // Check stale seq
+    // 2. Check actively executing in-flight seq (between pendingBySeq pop and responses persist)
+    const inFlight = this.inFlightBySeq.get(event.seq);
+    if (inFlight) {
+      if (inFlight.canonicalPayload !== canonicalPayload) {
+        return errResult(409, "PAYLOAD_MISMATCH");
+      }
+      return inFlight.promise;
+    }
+
+    // 3. Account check (400 does not consume seq or mutate state)
+    const accErr = validateAccountMembership(event, this.accountIds);
+    if (accErr) {
+      return errResult(400, accErr);
+    }
+
+    // 4. Check stale seq
     if (this.skippedSeqs.has(event.seq) || event.seq < this.nextSeq) {
       return errResult(409, "STALE_SEQ");
     }
 
-    // Check in-flight pending buffer for duplicate / mismatch
+    // 5. Check in-flight pending buffer for duplicate / mismatch
     const existingPending = this.pendingBySeq.get(event.seq);
     if (existingPending) {
       if (existingPending.canonicalPayload !== canonicalPayload) {

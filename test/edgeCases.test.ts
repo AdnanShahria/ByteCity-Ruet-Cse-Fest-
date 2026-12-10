@@ -324,5 +324,16 @@ describe("Bank Mechanics: INTERNAL holds, verdicts, freeze, and hold capacity", 
       stop: false,
     });
     expect(goodUnknown.ok).toBe(true);
+
+    // Relaxed fallback validation accepts unknown prefix when primary strict check fails
+    const relaxedUnknown = validateCompiledRuleBody(
+      {
+        when: { fact: "f.out_count_12m", op: "gte", value: 1 },
+        then: { decision: "HOLD", reason: "ACCOUNT_TAKEOVER", freeze: false },
+        stop: false,
+      },
+      true
+    );
+    expect(relaxedUnknown.ok).toBe(true);
   });
 });

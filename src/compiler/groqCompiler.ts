@@ -77,14 +77,18 @@ function isPlainObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function validateCondition(node: unknown, depth: number): string | null {
+function validateCondition(
+  node: unknown,
+  depth: number,
+  allowUnknownPrefixes: boolean
+): string | null {
   if (depth > 8) return "Condition nesting too deep";
   if (!isPlainObj(node)) return "Condition node must be an object";
 
   if ("all" in node) {
     if (!Array.isArray(node["all"])) return "'all' must be an array";
     for (const child of node["all"]) {
-      const err = validateCondition(child, depth + 1);
+      const err = validateCondition(child, depth + 1, allowUnknownPrefixes);
       if (err) return err;
     }
     return null;
@@ -93,14 +97,14 @@ function validateCondition(node: unknown, depth: number): string | null {
   if ("any" in node) {
     if (!Array.isArray(node["any"])) return "'any' must be an array";
     for (const child of node["any"]) {
-      const err = validateCondition(child, depth + 1);
+      const err = validateCondition(child, depth + 1, allowUnknownPrefixes);
       if (err) return err;
     }
     return null;
   }
 
   if ("not" in node) {
-    return validateCondition(node["not"], depth + 1);
+    return validateCondition(node["not"], depth + 1, allowUnknownPrefixes);
   }
 
   if (!("fact" in node) || typeof node["fact"] !== "string" || node["fact"].length === 0) {
@@ -108,18 +112,22 @@ function validateCondition(node: unknown, depth: number): string | null {
   }
   const fact = node["fact"];
 
-  // Prevent typos/hallucinations on official prefixes; unknown concepts must use "unknown.<slug>"
-  if (fact.startsWith("f.") && !(fact in FEATURE_SPECS)) {
-    return `Unknown feature '${fact}'. Use exact keyword from Keyword Table or 'unknown.<name>' if the concept/window is not defined.`;
-  }
-  if (
-    (fact.startsWith("account.") || fact.startsWith("txn.") || fact.startsWith("counterparty.")) &&
-    !BUILTIN_FACT_NAMES.has(fact)
-  ) {
-    return `Unknown built-in fact '${fact}'. Use exact keyword from Keyword Table or 'unknown.<name>'.`;
-  }
-  if (fact.startsWith("event.") && !ALLOWED_EVENT_FIELDS.has(fact)) {
-    return `Unknown event field '${fact}'. Use exact keyword from Keyword Table or 'unknown.<name>'.`;
+  if (!allowUnknownPrefixes) {
+    // Prevent typos/hallucinations on official prefixes; unknown concepts must use "unknown.<slug>"
+    if (fact.startsWith("f.") && !(fact in FEATURE_SPECS)) {
+      return `Unknown feature '${fact}'. Use exact keyword from Keyword Table or 'unknown.<name>' if the concept/window is not defined.`;
+    }
+    if (
+      (fact.startsWith("account.") ||
+        fact.startsWith("txn.") ||
+        fact.startsWith("counterparty.")) &&
+      !BUILTIN_FACT_NAMES.has(fact)
+    ) {
+      return `Unknown built-in fact '${fact}'. Use exact keyword from Keyword Table or 'unknown.<name>'.`;
+    }
+    if (fact.startsWith("event.") && !ALLOWED_EVENT_FIELDS.has(fact)) {
+      return `Unknown event field '${fact}'. Use exact keyword from Keyword Table or 'unknown.<name>'.`;
+    }
   }
 
   if (!("op" in node) || typeof node["op"] !== "string") {
@@ -170,11 +178,12 @@ function validateCondition(node: unknown, depth: number): string | null {
 }
 
 export function validateCompiledRuleBody(
-  raw: unknown
+  raw: unknown,
+  allowUnknownPrefixes = false
 ): { ok: true; body: CompiledRuleBody } | { ok: false; error: string } {
   if (!isPlainObj(raw)) return { ok: false, error: "Compiled rule must be a JSON object" };
 
-  const condErr = validateCondition(raw["when"], 1);
+  const condErr = validateCondition(raw["when"], 1, allowUnknownPrefixes);
   if (condErr) return { ok: false, error: condErr };
 
   if (!isPlainObj(raw["then"])) return { ok: false, error: "'then' must be an object" };
@@ -216,7 +225,8 @@ async function callGroqCompile(
   model: string,
   ruleText: string,
   feedback: string | null,
-  timeoutMs: number
+  timeoutMs: number,
+  allowUnknownPrefixesFallback = false
 ): Promise<CompiledRuleBody> {
   const userMessage = feedback
     ? `Compile this rule text to JSON:\n"${ruleText}"\n\nPrevious attempt failed validation: ${feedback}\nFix it and return ONLY the valid JSON object.`
@@ -266,8 +276,12 @@ async function callGroqCompile(
     throw new Error(`Groq returned invalid JSON: ${content.slice(0, 200)}`);
   }
 
-  const validated = validateCompiledRuleBody(parsed);
+  const validated = validateCompiledRuleBody(parsed, false);
   if (!validated.ok) {
+    if (allowUnknownPrefixesFallback) {
+      const relaxed = validateCompiledRuleBody(parsed, true);
+      if (relaxed.ok) return relaxed.body;
+    }
     throw new Error(validated.error);
   }
 
@@ -317,7 +331,7 @@ async function compileSingleRule(
 
   let lastErr: string | null = null;
   try {
-    const body = await callGroqCompile(opts.apiKey, primary, rule.text, null, 3500);
+    const body = await callGroqCompile(opts.apiKey, primary, rule.text, null, 4000, false);
     l1RuleCache.set(textHash, body);
     opts.cacheStore?.set(textHash, body);
     return { id: rule.id, priority: rule.priority, enabled: rule.enabled, ...body };
@@ -325,9 +339,9 @@ async function compileSingleRule(
     lastErr = err instanceof Error ? err.message : String(err);
   }
 
-  // Fallback attempt with error feedback
+  // Fallback attempt with error feedback (allows intentional unknown prefixes to gracefully resolve to missing)
   try {
-    const body = await callGroqCompile(opts.apiKey, fallback, rule.text, lastErr, 3000);
+    const body = await callGroqCompile(opts.apiKey, fallback, rule.text, lastErr, 3200, true);
     l1RuleCache.set(textHash, body);
     opts.cacheStore?.set(textHash, body);
     return { id: rule.id, priority: rule.priority, enabled: rule.enabled, ...body };

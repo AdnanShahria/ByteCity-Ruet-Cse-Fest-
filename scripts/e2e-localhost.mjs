@@ -212,6 +212,11 @@ async function testGapTimeoutIdempotencyAndErrors() {
   assert.equal(mismatch3.status, 409);
   assert.equal(mismatch3.body.error, "PAYLOAD_MISMATCH");
 
+  // Payload mismatch on seq=3 with tampered account_id => MUST be 409 PAYLOAD_MISMATCH (not 400 UNKNOWN_ACCOUNT)
+  const mismatchAcc3 = await postDecide({ ...bill3, account_id: "A-TAMPERED" });
+  assert.equal(mismatchAcc3.status, 409);
+  assert.equal(mismatchAcc3.body.error, "PAYLOAD_MISMATCH");
+
   // Validation checks
   const malformed = await postDecide("{bad json");
   assert.equal(malformed.status, 400);

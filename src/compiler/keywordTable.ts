@@ -478,20 +478,27 @@ CRITICAL COMPILER RULES:
    - Group: {"all": [...]} | {"any": [...]} | {"not": <condition>}
    - Maximum nesting depth is 5.
    - Empty group phrases: "all of an empty list of conditions are met, which is always true" => {"all":[]}; "any of an empty list of conditions..." => {"any":[]}.
-2. Operators ("op"):
+   - "it is not the case that <group>" => {"not": <group>}.
+2. Operators ("op") and exact §1.7 phrasing:
    - "eq": equals / is (for single value; NEVER use "in" unless phrased as "is one of" or a list)
-   - "neq": "is not equal to", "is something other than" (NOT "it is not the case that..." which is {"not": ...})
+   - "neq": "is not equal to", "is something other than" (NOT "it is not the case that..." which is {"not": ...}, and NOT "is none of these" which is "not_in")
    - "gt": "more than X"
    - "gte": "X or more", "at least X"
    - "lt": "less than X"
    - "lte": "X or less", "no more than X"
-   - "in": "is one of: ..." (for "one of an empty list of values, which is never true" => "value": [])
-   - "not_in": "is none of: ..." (even for a single element if phrased "is none of these: ...")
+   - "in": "is one of: ..." (for "one of an empty list of values, which is never true" => "op": "in", "value": [])
+   - "not_in": "is none of: ...", "is none of these: ..." — ALSO for a single element! e.g. "is none of these: \"BD\"" => {"op":"not_in","value":["BD"]}; for "none of an empty list of values" => {"op":"not_in","value":[]}
    - "contains_any": "contains any of these, ignoring case: ..." (array of strings, exact case/spacing/Bangla kept)
    - "is_missing": "is missing or null" (set "value": null)
-3. Strict Types:
-   - Booleans are true/false, numbers are integers (may exceed 32-bit), strings in quotes.
+3. Strict Types & Numbers:
+   - Booleans are true/false, numbers are integers (may exceed 32-bit, or be negative like -5), strings in quotes.
    - If the text explicitly specifies a mismatched type (e.g. "equals the number 1" for a boolean fact, or "equals the string \\"7000\\"" for a number fact), preserve that exact literal type (1 or "7000").
+   - Published enum phrases map to exact enum strings:
+     * segment: "elderly customers" -> "ELDERLY", "students" -> "STUDENT", "salaried" -> "SALARIED", "business" -> "BUSINESS", "expat family" -> "EXPAT_FAMILY", "general" -> "GENERAL"
+     * age_band: "aged 18 to 25" -> "18-25", "aged 26 to 35" -> "26-35", "aged 36 to 45" -> "36-45", "aged 46 to 59" -> "46-59", "aged 60 or more" -> "60+"
+     * rail: "sent by RTGS" / "RTGS" -> "RTGS", "NPSB" -> "NPSB", "BEFTN" -> "BEFTN", "internal" -> "INTERNAL"
+     * entry_mode: "online" -> "ONLINE", "point of sale" / "POS" -> "POS"
+     * verdict: "fraud" -> "FRAUD", "legit" -> "LEGIT"
 4. Outcome & Stop:
    - decision: "APPROVE" ("approve it"), "HOLD" ("hold it"), "DECLINE" ("decline it").
    - reason: "ACCOUNT_TAKEOVER" ("account takeover"), "MULE_ACTIVITY" ("mule activity"), "SOCIAL_ENGINEERING_SCAM" ("social engineering scam"), "CARD_TESTING" ("card testing"), "DORMANT_REACTIVATION" ("dormant reactivation"), "NONE" ("with no fraud reason").
