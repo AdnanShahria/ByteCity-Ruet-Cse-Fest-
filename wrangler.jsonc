@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "night-watch",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NIGHT_SESSION",
+        "class_name": "NightSessionDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NightSessionDO"]
+    }
+  ],
+  "vars": {
+    "GROQ_PRIMARY_MODEL": "openai/gpt-oss-120b",
+    "GROQ_FALLBACK_MODEL": "llama-3.3-70b-versatile"
+  }
+}
