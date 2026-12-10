@@ -626,4 +626,394 @@ describe("Bank Mechanics: INTERNAL holds, verdicts, freeze, and hold capacity", 
     });
     expect(unsafeSeq).toEqual({ ok: false, status: 400, error: "INVALID_FIELD" });
   });
+
+  it("enforces received_at >= ts while allowing equal or later received_at", () => {
+    const earlierRec = validateRawEvent(
+      makeTransfer(2, "2026-12-10T22:10:00+06:00", {
+        received_at: "2026-12-10T22:09:59+06:00",
+      })
+    );
+    expect(earlierRec).toEqual({ ok: false, status: 400, error: "INVALID_FIELD" });
+
+    const equalRec = validateRawEvent(
+      makeTransfer(2, "2026-12-10T22:10:00+06:00", {
+        received_at: "2026-12-10T22:10:00+06:00",
+      })
+    );
+    expect(equalRec.ok).toBe(true);
+
+    const laterRec = validateRawEvent(
+      makeTransfer(2, "2026-12-10T22:10:00+06:00", {
+        received_at: "2026-12-10T22:10:05+06:00",
+      })
+    );
+    expect(laterRec.ok).toBe(true);
+  });
+
+  it("does not false-positive in validateSemanticsAgainstText on compound rules and enforces stop/freeze", () => {
+    // 1. f.out_count_10m + txn.amount_pct_of_monthly_avg >= 100
+    expect(
+      validateSemanticsAgainstText(
+        {
+          when: {
+            all: [
+              { fact: "f.out_count_10m", op: "gte", value: 1 },
+              { fact: "txn.amount_pct_of_monthly_avg", op: "gte", value: 100 },
+            ],
+          },
+          then: { decision: "HOLD", reason: "ACCOUNT_TAKEOVER", freeze: false },
+          stop: false,
+        },
+        "If the number of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments) from the same account in the 10 minutes before this event is 1 or more, and the amount percentage of monthly average is 100 or more, hold it for the analysts as an account takeover and keep checking the rest."
+      )
+    ).toBeNull();
+
+    // 2. f.out_sum_90m + counterparty.is_new
+    expect(
+      validateSemanticsAgainstText(
+        {
+          when: {
+            all: [
+              { fact: "f.out_sum_90m", op: "gte", value: 10000 },
+              { fact: "counterparty.is_new", op: "eq", value: true },
+            ],
+          },
+          then: { decision: "DECLINE", reason: "MULE_ACTIVITY", freeze: false },
+          stop: true,
+        },
+        "If the sum of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments) of the same account in the 90 minutes before this event is 10000 or more, and it's a transfer to a payee they have never paid before, decline it as mule activity and don't check any further rules."
+      )
+    ).toBeNull();
+
+    // 3. f.out_count_25m + f.mins_since_fail
+    expect(
+      validateSemanticsAgainstText(
+        {
+          when: {
+            all: [
+              { fact: "f.out_count_25m", op: "gte", value: 1 },
+              { fact: "f.mins_since_fail", op: "lte", value: 40 },
+            ],
+          },
+          then: { decision: "HOLD", reason: "ACCOUNT_TAKEOVER", freeze: false },
+          stop: false,
+        },
+        "If the number of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments) of the same account in the 25 minutes before this event is 1 or more, and the minutes since the latest failed login is 40 or less, hold it for the analysts as an account takeover and keep checking the rest."
+      )
+    ).toBeNull();
+
+    // 4. memo containing "beneficiary" + f.mins_since_sim_swap
+    expect(
+      validateSemanticsAgainstText(
+        {
+          when: {
+            all: [
+              { fact: "event.memo", op: "contains_any", value: ["beneficiary"] },
+              { fact: "f.mins_since_sim_swap", op: "lte", value: 15 },
+            ],
+          },
+          then: { decision: "HOLD", reason: "SOCIAL_ENGINEERING_SCAM", freeze: false },
+          stop: false,
+        },
+        'If the memo contains any of these, ignoring case: "beneficiary", and the customer\'s SIM was swapped 15 minutes ago or less, hold it for the analysts as a social engineering scam and keep checking the rest.'
+      )
+    ).toBeNull();
+
+    // 5. f.senders_to_cp_60m + f.out_count_10m ("does not count")
+    expect(
+      validateSemanticsAgainstText(
+        {
+          when: {
+            all: [
+              { fact: "f.senders_to_cp_60m", op: "gte", value: 2 },
+              { fact: "f.out_count_10m", op: "gte", value: 1 },
+            ],
+          },
+          then: { decision: "HOLD", reason: "MULE_ACTIVITY", freeze: false },
+          stop: false,
+        },
+        "If the number of different accounts transferring to the same payee account in the 60 minutes before this event, including the current event, is 2 or more, and the number of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this event, which does not count the current event, is 1 or more, hold it for the analysts as mule activity and keep checking the rest."
+      )
+    ).toBeNull();
+
+    // Catch wrong stop and freeze flags
+    expect(
+      validateSemanticsAgainstText(
+        {
+          when: { fact: "event.amount", op: "gte", value: 1000 },
+          then: { decision: "DECLINE", reason: "MULE_ACTIVITY", freeze: false },
+          stop: false,
+        },
+        "If the amount is 1000 or more, decline it as mule activity and don't check any further rules."
+      )
+    ).toContain("stop");
+
+    expect(
+      validateSemanticsAgainstText(
+        {
+          when: { fact: "event.amount", op: "gte", value: 1000 },
+          then: { decision: "DECLINE", reason: "MULE_ACTIVITY", freeze: false },
+          stop: true,
+        },
+        "If the amount is 1000 or more, decline it as mule activity and freeze the account, and don't check any further rules."
+      )
+    ).toContain("freeze");
+
+    expect(
+      validateSemanticsAgainstText(
+        {
+          when: { fact: "event.amount", op: "gte", value: 1000 },
+          then: { decision: "DECLINE", reason: "MULE_ACTIVITY", freeze: true },
+          stop: true,
+        },
+        "If the amount is 1000 or more, decline it as mule activity and don't check any further rules."
+      )
+    ).toContain("freeze");
+  });
+});
+
+describe("Remaining Spec Coverage: Dhaka Midnight, History on Declines, Verdicts, Features & Operators", () => {
+  it("handles Dhaka vs UTC midnight boundary, card_max_30m vs 120m, dev_big_60m, cust_amt_60m, and missing operators", () => {
+    // 2026-12-11T00:05:00+06:00 is 2026-12-10T18:05:00Z (Dhaka calendar day = Dec 11, UTC = Dec 10)
+    const midnightDhaka = "2026-12-11T00:05:00+06:00";
+    const tPrior = "2026-12-10T23:50:00+06:00";
+
+    const transferAtMidnight = makeTransfer(5, midnightDhaka, {
+      amount: 10000,
+      memo: "",
+      counterparty: { account_id: "X-9", bank: "B", name: "N", first_seen: "2026-12-10" },
+    });
+
+    const history: HistoryEntry[] = [
+      {
+        seq: 2,
+        epochSec: parseDhakaTimestamp(tPrior)!.epochSec,
+        event: {
+          session_id: "S-1",
+          seq: 2,
+          type: "LOGIN",
+          ts: tPrior,
+          received_at: tPrior,
+          customer: makeCustomer(),
+          device_id: "D-1",
+          geo: "Dhaka",
+          success: true,
+        },
+      },
+      {
+        seq: 3,
+        epochSec: parseDhakaTimestamp(tPrior)!.epochSec,
+        event: makeTransfer(3, tPrior, { amount: 9999 }), // < 10000: excluded from f.dev_big_60m, included in f.cust_amt_60m
+      },
+      {
+        seq: 4,
+        epochSec: parseDhakaTimestamp(tPrior)!.epochSec,
+        event: makeTransfer(4, tPrior, { amount: 10000 }), // == 10000: included in f.dev_big_60m
+      },
+    ];
+
+    expect(
+      computeBuiltInFact("counterparty.first_seen_days", transferAtMidnight, {
+        availableBalance: 50000,
+        confirmedFraudPayees: new Set(),
+        history,
+      })
+    ).toBe(1);
+    expect(
+      computeBuiltInFact("txn.hour", transferAtMidnight, {
+        availableBalance: 50000,
+        confirmedFraudPayees: new Set(),
+        history,
+      })
+    ).toBe(0);
+
+    expect(computeFeature("f.dev_big_60m", transferAtMidnight, history)).toBe(1);
+    expect(computeFeature("f.cust_amt_60m", transferAtMidnight, history)).toBe(19999);
+
+    const cardTxn: EventEnvelope = {
+      session_id: "S-1",
+      seq: 6,
+      type: "CARD_TXN",
+      ts: midnightDhaka,
+      received_at: midnightDhaka,
+      customer: makeCustomer(),
+      account_id: "A-1",
+      amount: 750,
+      card_id: "CARD-99",
+      entry_mode: "POS",
+      merchant: { id: "M-1", category: "GROCERY", country: "BD" },
+    };
+    expect(computeFeature("f.card_max_30m", cardTxn, history)).toBeNull();
+    expect(computeFeature("f.card_max_120m", cardTxn, history)).toBe(750);
+
+    const ruleset: CompiledRuleset = {
+      version: "OPS-1",
+      default: { decision: "HOLD", reason: "CARD_TESTING" },
+      rules: [
+        {
+          id: "R-ANY-EMPTY",
+          priority: 1,
+          enabled: true,
+          when: { any: [] },
+          then: { decision: "DECLINE", reason: "MULE_ACTIVITY", freeze: true },
+          stop: true,
+        },
+        {
+          id: "R-NOT-IN-MISSING",
+          priority: 2,
+          enabled: true,
+          when: { fact: "event.merchant.country", op: "not_in", value: [] }, // missing on TRANSFER => false
+          then: { decision: "DECLINE", reason: "CARD_TESTING", freeze: false },
+          stop: true,
+        },
+        {
+          id: "R-IS-MISSING-EMPTY-MEMO",
+          priority: 3,
+          enabled: true,
+          when: { fact: "event.memo", op: "is_missing", value: null }, // "" is present => false
+          then: { decision: "DECLINE", reason: "ACCOUNT_TAKEOVER", freeze: false },
+          stop: true,
+        },
+        {
+          id: "R-NOT-NEQ-MISSING",
+          priority: 4,
+          enabled: true,
+          when: { not: { fact: "event.merchant.country", op: "neq", value: "BD" } }, // missing neq => false; not => true
+          then: { decision: "APPROVE", reason: "SOCIAL_ENGINEERING_SCAM", freeze: false },
+          stop: false,
+        },
+      ],
+    };
+
+    const evalTransfer = evaluateRuleset(ruleset, transferAtMidnight, {
+      availableBalance: 50000,
+      confirmedFraudPayees: new Set(),
+      history,
+    });
+    expect(evalTransfer.decision).toBe("APPROVE");
+    expect(evalTransfer.matched_rules).toEqual(["R-NOT-NEQ-MISSING"]);
+    expect(evalTransfer.reason_codes).toEqual(["SOCIAL_ENGINEERING_SCAM"]);
+
+    const evalCard = evaluateRuleset(ruleset, cardTxn, {
+      availableBalance: 50000,
+      confirmedFraudPayees: new Set(),
+      history,
+    });
+    expect(evalCard.decision).toBe("DECLINE");
+    expect(evalCard.matched_rules).toEqual(["R-NOT-IN-MISSING"]);
+  });
+
+  it("includes Step 2/3 declines in history, ignores dropped/future verdicts, and settles held INTERNAL transfer after freeze", () => {
+    const accounts = new Map<string, AccountState>([
+      ["A-1", { account_id: "A-1", customer_id: "C-1", balance: 5000, reserved: 0, frozen: false }],
+      ["A-2", { account_id: "A-2", customer_id: "C-2", balance: 1000, reserved: 0, frozen: true }],
+    ]);
+
+    const ruleset: CompiledRuleset = {
+      version: "VERDICT-1",
+      default: { decision: "APPROVE", reason: "NONE" },
+      rules: [
+        {
+          id: "R-HOLD-INTERNAL",
+          priority: 1,
+          enabled: true,
+          when: { fact: "event.rail", op: "eq", value: "INTERNAL" },
+          then: { decision: "HOLD", reason: "MULE_ACTIVITY", freeze: false },
+          stop: true,
+        },
+      ],
+    };
+
+    const state: SessionEngineState = {
+      accounts,
+      holds: new Map(),
+      hourlyHolds: new Map(),
+      confirmedFraudPayees: new Set(),
+      history: [],
+      holdCapacityPerHour: 5,
+      liveRuleset: ruleset,
+    };
+
+    // seq 2: HELD INTERNAL transfer A-1 -> A-2 (even though A-2 is frozen)
+    const r2 = processEventInOrder(
+      makeTransfer(2, "2026-12-10T22:05:00+06:00", {
+        amount: 3000,
+        rail: "INTERNAL",
+        counterparty: { account_id: "A-2", bank: "Byte City", name: "C2", first_seen: null },
+      }),
+      state
+    );
+    expect((r2.http.body as DecideSuccessBody).decision).toBe("HOLD");
+
+    // seq 3: INSUFFICIENT_FUNDS (Step 3 decline: available=2000 < 4000) still enters history!
+    const r3 = processEventInOrder(
+      makeTransfer(3, "2026-12-10T22:06:00+06:00", {
+        amount: 4000,
+        counterparty: { account_id: "X-INSUFF", bank: "DBBL", name: "Bad", first_seen: null },
+      }),
+      state
+    );
+    expect((r3.http.body as DecideSuccessBody).reason_codes).toEqual(["INSUFFICIENT_FUNDS"]);
+    expect(computeFeature("f.out_count_10m", makeTransfer(4, "2026-12-10T22:07:00+06:00"), state.history)).toBe(2);
+
+    // Freeze A-1, then Step 2 ACCOUNT_FROZEN also enters history
+    accounts.get("A-1")!.frozen = true;
+    const r4 = processEventInOrder(
+      makeTransfer(4, "2026-12-10T22:07:00+06:00", {
+        amount: 500,
+        counterparty: { account_id: "X-FROZ", bank: "DBBL", name: "Froz", first_seen: null },
+      }),
+      state
+    );
+    expect((r4.http.body as DecideSuccessBody).reason_codes).toEqual(["ACCOUNT_FROZEN"]);
+    expect(computeFeature("f.out_count_10m", makeTransfer(5, "2026-12-10T22:08:00+06:00"), state.history)).toBe(3);
+
+    // seq 5: FRAUD verdict on seq 3 (INSUFFICIENT_FUNDS declined transfer) marks X-INSUFF as confirmed_fraud
+    processEventInOrder(
+      {
+        session_id: "S-1",
+        seq: 5,
+        type: "ANALYST_VERDICT",
+        ts: "2026-12-10T22:08:00+06:00",
+        received_at: "2026-12-10T22:08:00+06:00",
+        ref_seq: 3,
+        verdict: "FRAUD",
+      },
+      state
+    );
+    expect(state.confirmedFraudPayees.has("X-INSUFF")).toBe(true);
+
+    // seq 6: FRAUD verdict on dropped/future seq 99 is a complete no-op
+    processEventInOrder(
+      {
+        session_id: "S-1",
+        seq: 6,
+        type: "ANALYST_VERDICT",
+        ts: "2026-12-10T22:09:00+06:00",
+        received_at: "2026-12-10T22:09:00+06:00",
+        ref_seq: 99,
+        verdict: "FRAUD",
+      },
+      state
+    );
+    expect(accounts.get("A-1")!.balance).toBe(5000);
+    expect(accounts.get("A-1")!.reserved).toBe(3000);
+
+    // seq 7: LEGIT verdict on held seq 2 captures A-1 and credits frozen A-2!
+    processEventInOrder(
+      {
+        session_id: "S-1",
+        seq: 7,
+        type: "ANALYST_VERDICT",
+        ts: "2026-12-10T22:10:00+06:00",
+        received_at: "2026-12-10T22:10:00+06:00",
+        ref_seq: 2,
+        verdict: "LEGIT",
+      },
+      state
+    );
+    expect(accounts.get("A-1")!.balance).toBe(2000);
+    expect(accounts.get("A-1")!.reserved).toBe(0);
+    expect(accounts.get("A-2")!.balance).toBe(4000);
+  });
 });

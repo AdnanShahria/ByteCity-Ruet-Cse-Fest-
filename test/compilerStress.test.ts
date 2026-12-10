@@ -392,4 +392,101 @@ describe("Groq Compiler Stress Test (12 Hard §1.7 English Rules)", () => {
     expect(b5b6Res.matched_rules).toEqual(["B6-EMPTY-STR"]);
     expect(b5b6Res.facts["counterparty.is_new"]).toBe(true);
   }, 30_000);
+
+  it("compiles event.type rules, confusable feature pairs, and compound false-positive guards via live Groq", async () => {
+    const apiKey = loadGroqKey();
+
+    const rulesetInput: RulesetInput = {
+      version: "CONFUSABLE-1",
+      default: { decision: "APPROVE", reason: "NONE" },
+      rules: [
+        {
+          id: "C-EVT-TYPES",
+          priority: 1,
+          enabled: true,
+          text: "If the event type is one of: card payment, MFS cash-out, bill payment, hold it for the analysts as card testing and keep checking the rest.",
+        },
+        {
+          id: "C-SUM-30M-EXCL",
+          priority: 2,
+          enabled: true,
+          text: "If the sum of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments) of the same account in the 30 minutes before this event, not counting the current event, is 50000 or more, hold it for the analysts as mule activity and keep checking the rest.",
+        },
+        {
+          id: "C-SUM-30M-INC",
+          priority: 3,
+          enabled: true,
+          text: "If the sum of outgoing payments (transfers, MFS cash-outs, card payments or bill payments) of the same account in the 30 minutes before this event, including the current event, is 50000 or more, hold it for the analysts as mule activity and keep checking the rest.",
+        },
+        {
+          id: "C-LAST-MEMO",
+          priority: 4,
+          enabled: true,
+          text: 'If the memo of the latest earlier transfer of the same account contains any of these, ignoring case: "gift", hold it for the analysts as a social engineering scam and keep checking the rest.',
+        },
+        {
+          id: "C-LAST-OUT-MEMO",
+          priority: 5,
+          enabled: true,
+          text: 'If the memo of the latest earlier transfer or MFS cash-out of the same account contains any of these, ignoring case: "cash", hold it for the analysts as mule activity and keep checking the rest.',
+        },
+        {
+          id: "C-CARD-MAX-30-120",
+          priority: 6,
+          enabled: true,
+          text: "If both the largest amount among earlier card payments of the same card in the 30 minutes before this event (not counting the current event) is 1000 or more and the largest amount among earlier card payments of the same card in the 120 minutes before this event (including the current event) is 5000 or more, decline it as card testing and don't check any further rules.",
+        },
+        {
+          id: "C-DEV-PEOPLE-VS-DEVICES",
+          priority: 7,
+          enabled: true,
+          text: "If the number of different customers among earlier logins or transfers of the same device in the 60 minutes before this event is 2 or more, or the number of different devices among earlier logins of the same customer in the 60 minutes before this event is 3 or more, hold it for the analysts as an account takeover and keep checking the rest.",
+        },
+        {
+          id: "C-TRAP-OUT10-PCT100",
+          priority: 8,
+          enabled: true,
+          text: "If the number of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments) of the same account in the 10 minutes before this event is 1 or more and the amount percentage of monthly average is 100 or more, hold it for the analysts as an account takeover and keep checking the rest.",
+        },
+        {
+          id: "C-TRAP-OUT90-ISNEW",
+          priority: 9,
+          enabled: true,
+          text: "If the sum of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments) of the same account in the 90 minutes before this event is 10000 or more and it's a transfer to a payee they have never paid before, decline it as mule activity and don't check any further rules.",
+        },
+      ],
+    };
+
+    const compiled = await compileRuleset(rulesetInput, { apiKey });
+    expect(compiled.rules.length).toBe(9);
+    const byId = new Map(compiled.rules.map((r) => [r.id, r]));
+
+    expect(byId.get("C-EVT-TYPES")!.when).toEqual({
+      fact: "event.type",
+      op: "in",
+      value: ["CARD_TXN", "MFS_CASHOUT", "BILL_PAY"],
+    });
+    expect(JSON.stringify(byId.get("C-SUM-30M-EXCL")!.when)).toContain('"f.out_sum_30m"');
+    expect(JSON.stringify(byId.get("C-SUM-30M-INC")!.when)).toContain('"f.out_sum_30m_inc"');
+    expect(JSON.stringify(byId.get("C-LAST-MEMO")!.when)).toContain('"f.last_memo"');
+    expect(JSON.stringify(byId.get("C-LAST-OUT-MEMO")!.when)).toContain('"f.last_out_memo"');
+
+    const cardMaxStr = JSON.stringify(byId.get("C-CARD-MAX-30-120")!.when);
+    expect(cardMaxStr).toContain('"f.card_max_30m"');
+    expect(cardMaxStr).toContain('"f.card_max_120m"');
+
+    const devStr = JSON.stringify(byId.get("C-DEV-PEOPLE-VS-DEVICES")!.when);
+    expect(devStr).toContain('"f.dev_people_60m"');
+    expect(devStr).toContain('"f.devices_60m"');
+
+    const trap1Str = JSON.stringify(byId.get("C-TRAP-OUT10-PCT100")!.when);
+    expect(trap1Str).toContain('"f.out_count_10m"');
+    expect(trap1Str).toContain('"txn.amount_pct_of_monthly_avg"');
+    expect(trap1Str).not.toContain('"f.small_card_10m"');
+
+    const trap2Str = JSON.stringify(byId.get("C-TRAP-OUT90-ISNEW")!.when);
+    expect(trap2Str).toContain('"f.out_sum_90m"');
+    expect(trap2Str).toContain('"counterparty.is_new"');
+    expect(trap2Str).not.toContain('"f.out_new_sum_90m"');
+  }, 30_000);
 });

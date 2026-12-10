@@ -74,7 +74,7 @@ const ALLOWED_EVENT_FIELDS = new Set<string>([
 const l1RuleCache = new Map<string, CompiledRuleBody>();
 
 const COMPILER_CACHE_VERSION = "nw-compiler-v2:";
-const MAX_COMPILE_CONCURRENCY = 6;
+const MAX_COMPILE_CONCURRENCY = 4;
 
 /**
  * Unambiguous canonical aliases for exact-same-window/meaning misnamed facts
@@ -265,8 +265,13 @@ export function validateSemanticsAgainstText(
   }
 
   // Safety net if AST fell back to any unrecognized/unknown fact
+  const textNoOutgoingList = ruleText.replace(
+    /\(?\s*(?:a\s+)?transfers?,\s*MFS\s+cash-?outs?,\s*card\s+payments?\s+or\s+bill\s+payments?\s*\)?/gi,
+    ""
+  );
+
   if (
-    /\bbeneficiary\b/i.test(ruleText) &&
+    /(?:added[^.]{0,60}\bbeneficiary\b|\bbeneficiary\b[^.]{0,60}\badded\b)/i.test(ruleText) &&
     /\bminutes?\b/i.test(ruleText) &&
     !hasFact("counterparty.mins_since_beneficiary_add")
   ) {
@@ -274,27 +279,30 @@ export function validateSemanticsAgainstText(
   }
 
   if (
-    /\b25\s+minutes?\b/i.test(ruleText) &&
-    /\blog\s*in/i.test(ruleText) &&
-    /(?:\bfail|success\s+equals\s+false)/i.test(ruleText) &&
+    /(?:(?:fail(?:ed)?\s+(?:to\s+)?log\s*ins?|log\s*ins?[^,.;]{0,50}success\s+equals\s+false)[^,.;]{0,70}\b25\s+minutes?\b|\b25\s+minutes?\b[^,.;]{0,70}(?:fail(?:ed)?\s+(?:to\s+)?log\s*ins?|success\s+equals\s+false))/i.test(
+      ruleText
+    ) &&
     !hasFact("f.failed_25m")
   ) {
     return "Customer failed logins in 25 minutes must use feature 'f.failed_25m'.";
   }
 
   if (
-    /\b10\s+minutes?\b/i.test(ruleText) &&
-    /\bcard\b/i.test(ruleText) &&
-    /\b100\b/.test(ruleText) &&
+    /\b10\s+minutes?\b/i.test(textNoOutgoingList) &&
+    /\bcard\b/i.test(textNoOutgoingList) &&
+    /(?:at\s+most\s+100|no\s+more\s+than\s+100|100(?:\s+Taka)?\s+or\s+less|small\s+card)/i.test(
+      textNoOutgoingList
+    ) &&
     !hasFact("f.small_card_10m")
   ) {
     return "Small card payments (amount <= 100) of the same card in 10 minutes must use feature 'f.small_card_10m'.";
   }
 
   if (
-    /\b90\s+minutes?\b/i.test(ruleText) &&
-    /\btransfer/i.test(ruleText) &&
-    /(?:never\s+paid\s+before|first_seen\s+is\s+missing|new\s+payee)/i.test(ruleText) &&
+    /\b90\s+minutes?\b/i.test(textNoOutgoingList) &&
+    /(?:sum|total)[^.]{0,60}\btransfers\b[^.]{0,80}(?:never\s+paid\s+before|first_seen\s+is\s+missing|new\s+payees?)/i.test(
+      textNoOutgoingList
+    ) &&
     !hasFact("f.out_new_sum_90m")
   ) {
     return "Sum of earlier transfers of the same account to new payees in 90 minutes must use feature 'f.out_new_sum_90m'.";
@@ -303,11 +311,28 @@ export function validateSemanticsAgainstText(
   if (
     /\b60\s+minutes?\b/i.test(ruleText) &&
     /\b(?:different|distinct)\b/i.test(ruleText) &&
-    /\bpayee\b/i.test(ruleText) &&
-    /(?:not\s+counting|does\s+not\s+count|doesn't\s+count)/i.test(ruleText) &&
+    /\bpayee\b[^.]{0,120}(?:not\s+counting|does\s+not\s+count|doesn't\s+count)/i.test(ruleText) &&
     !hasFact("f.payers_60m")
   ) {
     return "Distinct accounts transferring to the same payee in 60 minutes (current event does NOT count) must use feature 'f.payers_60m'.";
+  }
+
+  // Deterministic §1.7 stop & freeze guards
+  if (/don['’]t\s+check\s+any\s+further\s+rules/i.test(ruleText) && body.stop !== true) {
+    return "Text says 'don't check any further rules', so 'stop' must be true.";
+  }
+  if (/keep\s+checking\s+the\s+rest/i.test(ruleText) && body.stop !== false) {
+    return "Text says 'keep checking the rest', so 'stop' must be false.";
+  }
+  if (
+    /\bfreeze\s+the\s+account\b/i.test(ruleText) &&
+    body.then.decision === "DECLINE" &&
+    body.then.freeze !== true
+  ) {
+    return "Text says 'and freeze the account' on a DECLINE rule, so 'then.freeze' must be true.";
+  }
+  if (!/\bfreeze\s+the\s+account\b/i.test(ruleText) && body.then.freeze === true) {
+    return "Text does NOT say 'freeze the account', so 'then.freeze' must be false.";
   }
 
   return null;
@@ -473,7 +498,8 @@ async function fetchGroqWithRetry(
   timeoutMs: number
 ): Promise<Response> {
   const deadline = Date.now() + timeoutMs;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const remaining = deadline - Date.now();
     if (remaining <= 100) {
       throw new Error("Groq request budget exhausted");
@@ -491,11 +517,24 @@ async function fetchGroqWithRetry(
     if (res.ok) return res;
 
     const retryable = res.status === 429 || res.status >= 500;
+    const retryAfterHeader = res.headers.get("retry-after");
     const errText = await res.text().catch(() => "");
-    if (!retryable || attempt === 1 || deadline - Date.now() <= 500) {
+    const timeLeft = deadline - Date.now();
+    if (!retryable || attempt === maxAttempts - 1 || timeLeft <= 500) {
       throw new Error(`Groq HTTP ${res.status}: ${errText.slice(0, 300)}`);
     }
-    await new Promise((r) => setTimeout(r, 250));
+
+    let delayMs = 250 * (attempt + 1);
+    if (retryAfterHeader) {
+      const parsedSec = Number(retryAfterHeader);
+      if (Number.isFinite(parsedSec) && parsedSec > 0) {
+        delayMs = Math.ceil(parsedSec * 1000);
+      }
+    }
+    const clampedDelay = Math.min(delayMs, Math.max(0, timeLeft - 400));
+    if (clampedDelay > 0) {
+      await new Promise((r) => setTimeout(r, clampedDelay));
+    }
   }
   throw new Error("Groq request failed after retry");
 }
@@ -614,7 +653,7 @@ async function compileSingleRule(
 
   let lastErr: string | null = null;
   try {
-    const body = await callGroqCompile(opts.apiKey, primary, rule.text, null, 4000, false);
+    const body = await callGroqCompile(opts.apiKey, primary, rule.text, null, 3800, false);
     l1RuleCache.set(textHash, body);
     opts.cacheStore?.set(textHash, body);
     return { id: rule.id, priority: rule.priority, enabled: rule.enabled, ...body };
@@ -624,7 +663,7 @@ async function compileSingleRule(
 
   // Fallback attempt with error feedback (allows intentional unknown prefixes to gracefully resolve to missing)
   try {
-    const body = await callGroqCompile(opts.apiKey, fallback, rule.text, lastErr, 3200, true);
+    const body = await callGroqCompile(opts.apiKey, fallback, rule.text, lastErr, 3000, true);
     l1RuleCache.set(textHash, body);
     opts.cacheStore?.set(textHash, body);
     return { id: rule.id, priority: rule.priority, enabled: rule.enabled, ...body };

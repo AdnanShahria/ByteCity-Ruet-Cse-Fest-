@@ -214,6 +214,12 @@ export function validateRawEvent(body: unknown): ValidationResult {
   const recErr = checkRequiredTimestamp(body, "received_at");
   if (recErr) return recErr;
 
+  const parsedTs = parseDhakaTimestamp(body["ts"] as string)!;
+  const parsedRec = parseDhakaTimestamp(body["received_at"] as string)!;
+  if (parsedRec.epochSec < parsedTs.epochSec) {
+    return fail("INVALID_FIELD");
+  }
+
   const type = body["type"] as EventType;
 
   switch (type) {

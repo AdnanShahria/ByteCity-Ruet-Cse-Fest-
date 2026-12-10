@@ -635,24 +635,24 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
       return inFlight.promise;
     }
 
-    // 3. Account check (400 does not consume seq or mutate state)
-    const accErr = validateAccountMembership(event, this.accountIds);
-    if (accErr) {
-      return errResult(400, accErr);
-    }
-
-    // 4. Check stale seq
-    if (this.skippedSeqs.has(event.seq) || event.seq < this.nextSeq) {
-      return errResult(409, "STALE_SEQ");
-    }
-
-    // 5. Check in-flight pending buffer for duplicate / mismatch
+    // 3. Check in-flight pending buffer for duplicate / mismatch (before account check so tampered account_id returns 409)
     const existingPending = this.pendingBySeq.get(event.seq);
     if (existingPending) {
       if (existingPending.canonicalPayload !== canonicalPayload) {
         return errResult(409, "PAYLOAD_MISMATCH");
       }
       return existingPending.promise;
+    }
+
+    // 4. Account check (400 does not consume seq or mutate state)
+    const accErr = validateAccountMembership(event, this.accountIds);
+    if (accErr) {
+      return errResult(400, accErr);
+    }
+
+    // 5. Check stale seq
+    if (this.skippedSeqs.has(event.seq) || event.seq < this.nextSeq) {
+      return errResult(409, "STALE_SEQ");
     }
 
     // Create slot for this seq

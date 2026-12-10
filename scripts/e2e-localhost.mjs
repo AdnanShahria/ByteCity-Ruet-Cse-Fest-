@@ -451,6 +451,142 @@ async function testReport1BugRegressions() {
   console.log("  BUG-07 huge seq gap skip, BUG-01 beneficiary_add, and BUG-06 empty contains_any all passed!");
 }
 
+async function testAdvancedOooAndParallelColdStarts() {
+  console.log("\n[6/6] Testing dropped seq + OOO RULES_UPDATE, pendingBySeq PAYLOAD_MISMATCH, and 5 parallel cold-start nights...");
+
+  // 1) Dropped seq=2 + OOO seq=4 (TRANSFER) arriving 50ms BEFORE seq=3 (RULES_UPDATE) + pendingBySeq tampered account_id
+  const sidOoo = `OOO-RULES-${Date.now()}`;
+  const startOoo = await postDecide({
+    session_id: sidOoo,
+    seq: 1,
+    type: "SESSION_START",
+    ts: "2026-12-10T22:00:00+06:00",
+    received_at: "2026-12-10T22:00:00+06:00",
+    config: {
+      night_start: "2026-12-10T22:00:00+06:00",
+      night_end: "2026-12-11T04:00:00+06:00",
+      hold_capacity_per_hour: 5,
+      gap_timeout_ms: 1500,
+      accounts: [{ account_id: "A-OOO", customer_id: "C-OOO", balance: 100000 }],
+      rules: { version: "OOO-1", default: { decision: "APPROVE", reason: "NONE" }, rules: [] },
+    },
+  });
+  assert.equal(startOoo.status, 200);
+
+  const transfer4 = {
+    session_id: sidOoo,
+    seq: 4,
+    type: "TRANSFER",
+    ts: "2026-12-10T22:10:00+06:00",
+    received_at: "2026-12-10T22:10:00+06:00",
+    customer: {
+      id: "C-OOO",
+      segment: "GENERAL",
+      age_band: "26-35",
+      account_age_days: 100,
+      last_active_days: 1,
+      avg_monthly_out: 10000,
+      home_geo: "Dhaka",
+    },
+    account_id: "A-OOO",
+    amount: 7000,
+    rail: "NPSB",
+    device_id: "D-1",
+    geo: "Dhaka",
+    counterparty: { account_id: "X-1", bank: "EBL", name: "Payee", first_seen: null },
+    memo: "ooo test",
+  };
+
+  const rulesUpdate3 = {
+    session_id: sidOoo,
+    seq: 3,
+    type: "RULES_UPDATE",
+    ts: "2026-12-10T22:05:00+06:00",
+    received_at: "2026-12-10T22:05:00+06:00",
+    rules: {
+      version: "OOO-2",
+      default: { decision: "APPROVE", reason: "NONE" },
+      rules: [
+        {
+          id: "R-OOO-HOLD",
+          priority: 1,
+          enabled: true,
+          text: "If the transfer amount is 5000 Taka or more, hold it for the analysts as mule activity and don't check any further rules.",
+        },
+      ],
+    },
+  };
+
+  // Send seq=4 first (blocks on dropped seq=2)
+  const pSeq4 = postDecide(transfer4);
+  await new Promise((r) => setTimeout(r, 80));
+
+  // While seq=4 is buffered in pendingBySeq, send a duplicate seq=4 with tampered account_id => MUST be 409 PAYLOAD_MISMATCH
+  const tamperedPending4 = await postDecide({ ...transfer4, account_id: "A-TAMPERED" });
+  assert.equal(tamperedPending4.status, 409);
+  assert.equal(tamperedPending4.body.error, "PAYLOAD_MISMATCH");
+
+  // Send seq=3 (RULES_UPDATE) before the 1500ms gap timeout fires
+  const pSeq3 = postDecide(rulesUpdate3);
+  const [res4, res3] = await Promise.all([pSeq4, pSeq3]);
+
+  assert.equal(res3.status, 200);
+  assert.equal(res3.body.decision, "ACK");
+  assert.equal(res4.status, 200);
+  assert.equal(res4.body.decision, "HOLD");
+  assert.deepEqual(res4.body.matched_rules, ["R-OOO-HOLD"]);
+  assert.ok(res4.ms < 8000, `seq 4 exceeded 8s budget: ${res4.ms}ms`);
+  console.log(`  Dropped seq=2 + OOO seq=4 before seq=3 RULES_UPDATE passed (seq4=${res4.ms.toFixed(1)}ms, pendingBySeq mismatch=409)`);
+
+  // 2) 5 parallel cold-start nights with distinct uncached rules simultaneously
+  const nonce = Date.now();
+  const coldStartRequests = [1, 2, 3, 4, 5].map((i) => {
+    const threshold = 10000 + i * 111 + (nonce % 97);
+    return postDecide({
+      session_id: `COLD-${nonce}-${i}`,
+      seq: 1,
+      type: "SESSION_START",
+      ts: "2026-12-10T22:00:00+06:00",
+      received_at: "2026-12-10T22:00:00+06:00",
+      config: {
+        night_start: "2026-12-10T22:00:00+06:00",
+        night_end: "2026-12-11T04:00:00+06:00",
+        hold_capacity_per_hour: 5,
+        gap_timeout_ms: 1500,
+        accounts: [{ account_id: `A-COLD-${i}`, customer_id: `C-COLD-${i}`, balance: 100000 }],
+        rules: {
+          version: `COLD-R-${i}`,
+          default: { decision: "APPROVE", reason: "NONE" },
+          rules: [
+            {
+              id: `R-COLD-${i}-A`,
+              priority: 1,
+              enabled: true,
+              text: `If the amount is ${threshold} Taka or more and the customer's SIM was swapped 60 minutes ago or less, decline it as an account takeover and freeze the account, and don't check any further rules.`,
+            },
+            {
+              id: `R-COLD-${i}-B`,
+              priority: 2,
+              enabled: true,
+              text: `If the number of earlier outgoing payments (transfers, MFS cash-outs, card payments or bill payments) from the same account in the 10 minutes before this event is ${i} or more, hold it for the analysts as mule activity and keep checking the rest.`,
+            },
+          ],
+        },
+      },
+    });
+  });
+
+  const coldResults = await Promise.all(coldStartRequests);
+  for (let i = 0; i < coldResults.length; i++) {
+    const r = coldResults[i];
+    assert.equal(r.status, 200, `Cold start ${i + 1} failed with ${r.status}: ${JSON.stringify(r.body)}`);
+    assert.equal(r.body.decision, "ACK");
+    assert.ok(r.ms < 8000, `Cold start ${i + 1} took ${r.ms.toFixed(1)}ms (>8000ms)`);
+  }
+  const maxColdMs = Math.max(...coldResults.map((r) => r.ms));
+  console.log(`  5 parallel cold-start nights (10 distinct uncached rules) all returned 200 ACK (max=${maxColdMs.toFixed(1)}ms)`);
+}
+
 async function main() {
   await waitForHealth();
   console.log(`Health check OK at ${BASE_URL}/health`);
@@ -459,6 +595,7 @@ async function main() {
   await testGapTimeoutIdempotencyAndErrors();
   await testSessionIsolation();
   await testReport1BugRegressions();
+  await testAdvancedOooAndParallelColdStarts();
   console.log("\nALL E2E CHECKS PASSED!");
 }
 
