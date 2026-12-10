@@ -220,5 +220,176 @@ describe("Groq Compiler Stress Test (12 Hard §1.7 English Rules)", () => {
 
     // S-12: negative number -5
     expect(JSON.stringify(byId.get("S-12-NEGATIVE-NUMBER")!.when)).toContain("-5");
-  });
+  }, 30_000);
+
+  it("compiles all BUG-01..BUG-06 phrasings from test report 1 accurately via live Groq", async () => {
+    const apiKey = loadGroqKey();
+
+    const rulesetInput: RulesetInput = {
+      version: "BUG-REPRO-1",
+      default: { decision: "APPROVE", reason: "NONE" },
+      rules: [
+        {
+          id: "B1-A",
+          priority: 1,
+          enabled: true,
+          text: "If the full minutes since this customer last added this payee as a beneficiary are 30 or less, decline it as a social engineering scam and don't check any further rules.",
+        },
+        {
+          id: "B1-B",
+          priority: 2,
+          enabled: true,
+          text: "If Full minutes that had passed, when this event happened, since this customer last added this payee as a beneficiary is 30 or less, decline it as a social engineering scam and don't check any further rules.",
+        },
+        {
+          id: "B1-C",
+          priority: 3,
+          enabled: true,
+          text: "If the customer added this payee as a beneficiary 30 minutes ago or less, decline it as a social engineering scam and don't check any further rules.",
+        },
+        {
+          id: "B2-DEV-FAIL",
+          priority: 4,
+          enabled: true,
+          text: "If the number of earlier failed logins on the same device in the 30 minutes before this event is 1 or more, hold it for the analysts as an account takeover and keep checking the rest.",
+        },
+        {
+          id: "B3-F25-A",
+          priority: 5,
+          enabled: true,
+          text: "If the customer failed to log in 1 or more times in the 25 minutes before this event, hold it for the analysts as an account takeover and keep checking the rest.",
+        },
+        {
+          id: "B3-F25-B",
+          priority: 6,
+          enabled: true,
+          text: "If the number of earlier logins of the same customer whose success equals false in the 25 minutes before this event is 1 or more, hold it for the analysts as an account takeover and keep checking the rest.",
+        },
+        {
+          id: "B4-SMALL-CARD",
+          priority: 7,
+          enabled: true,
+          text: "If the number of earlier card payments of the same card whose amount is at most 100 in the 10 minutes before this event is 2 or more, hold it for the analysts as card testing and keep checking the rest.",
+        },
+        {
+          id: "B4-OUT-NEW",
+          priority: 8,
+          enabled: true,
+          text: "If the total amount of earlier transfers of the same account to payees never paid before in the 90 minutes before this event is 10000 or more, hold it for the analysts as mule activity and keep checking the rest.",
+        },
+        {
+          id: "B5-BOOL-NUM1",
+          priority: 9,
+          enabled: true,
+          text: "If whether this is a transfer to a payee the customer has never paid before equals the number 1, decline it as mule activity and don't check any further rules.",
+        },
+        {
+          id: "B6-EMPTY-STR",
+          priority: 10,
+          enabled: true,
+          text: 'If the memo contains any of these, ignoring case: "", hold it for the analysts as a social engineering scam and keep checking the rest.',
+        },
+      ],
+    };
+
+    const compiled = await compileRuleset(rulesetInput, { apiKey });
+    expect(compiled.rules.length).toBe(10);
+    const byId = new Map(compiled.rules.map((r) => [r.id, r]));
+
+    expect(JSON.stringify(byId.get("B1-A")!.when)).toContain("counterparty.mins_since_beneficiary_add");
+    expect(JSON.stringify(byId.get("B1-B")!.when)).toContain("counterparty.mins_since_beneficiary_add");
+    expect(JSON.stringify(byId.get("B1-C")!.when)).toContain("counterparty.mins_since_beneficiary_add");
+    expect(JSON.stringify(byId.get("B2-DEV-FAIL")!.when)).toContain("f.dev_fail_30m");
+    expect(JSON.stringify(byId.get("B2-DEV-FAIL")!.when)).not.toContain("f.failed_logins_30m");
+    expect(JSON.stringify(byId.get("B3-F25-A")!.when)).toContain("f.failed_25m");
+    expect(JSON.stringify(byId.get("B3-F25-B")!.when)).toContain("f.failed_25m");
+    expect(JSON.stringify(byId.get("B4-SMALL-CARD")!.when)).toContain("f.small_card_10m");
+    expect(JSON.stringify(byId.get("B4-OUT-NEW")!.when)).toContain("f.out_new_sum_90m");
+    expect(byId.get("B5-BOOL-NUM1")!.when).toEqual({
+      fact: "counterparty.is_new",
+      op: "eq",
+      value: 1,
+    });
+    expect(byId.get("B6-EMPTY-STR")!.when).toEqual({
+      fact: "event.memo",
+      op: "contains_any",
+      value: [""],
+    });
+
+    // End-to-end rule evaluation against compiled ruleset
+    const benTs = "2026-12-10T22:00:00+06:00";
+    const txnTs = "2026-12-10T22:20:00+06:00";
+    const transferEvent: EventEnvelope = {
+      session_id: "BUG-TEST",
+      seq: 3,
+      type: "TRANSFER",
+      ts: txnTs,
+      received_at: txnTs,
+      customer: {
+        id: "C-1",
+        segment: "GENERAL",
+        age_band: "26-35",
+        account_age_days: 200,
+        last_active_days: 1,
+        avg_monthly_out: 20000,
+        home_geo: "Dhaka",
+      },
+      account_id: "A-1",
+      amount: 5000,
+      rail: "NPSB",
+      device_id: "D-1",
+      geo: "Dhaka",
+      counterparty: {
+        account_id: "X-NEW",
+        bank: "EBL",
+        name: "Payee",
+        first_seen: null,
+      },
+      memo: "ok",
+    };
+
+    const benHistory: HistoryEntry[] = [
+      {
+        seq: 2,
+        epochSec: parseDhakaTimestamp(benTs)!.epochSec,
+        event: {
+          session_id: "BUG-TEST",
+          seq: 2,
+          type: "BENEFICIARY_ADD",
+          ts: benTs,
+          received_at: benTs,
+          customer: transferEvent["customer"],
+          beneficiary: { account_id: "X-NEW", bank: "EBL", name: "Payee" },
+        },
+      },
+    ];
+
+    const res = evaluateRuleset(compiled, transferEvent, {
+      availableBalance: 100000,
+      confirmedFraudPayees: new Set(),
+      history: benHistory,
+    });
+    expect(res.decision).toBe("DECLINE");
+    expect(res.matched_rules).toEqual(["B1-A"]);
+    expect(res.facts["counterparty.mins_since_beneficiary_add"]).toBe(20);
+    expect(res.facts["f.dev_fail_30m"]).toBe(0);
+    expect(res.facts["f.failed_25m"]).toBe(0);
+    expect(res.facts["f.small_card_10m"]).toBeNull();
+    expect(res.facts["f.out_new_sum_90m"]).toBe(0);
+    expect(res.facts["counterparty.is_new"]).toBe(true);
+
+    // Test B5 + B6 directly
+    const b5b6Res = evaluateRuleset(
+      {
+        version: "T",
+        default: { decision: "APPROVE", reason: "NONE" },
+        rules: [byId.get("B5-BOOL-NUM1")!, byId.get("B6-EMPTY-STR")!],
+      },
+      transferEvent,
+      { availableBalance: 100000, confirmedFraudPayees: new Set(), history: [] }
+    );
+    expect(b5b6Res.decision).toBe("HOLD");
+    expect(b5b6Res.matched_rules).toEqual(["B6-EMPTY-STR"]);
+    expect(b5b6Res.facts["counterparty.is_new"]).toBe(true);
+  }, 30_000);
 });

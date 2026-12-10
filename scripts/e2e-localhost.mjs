@@ -229,7 +229,7 @@ async function testGapTimeoutIdempotencyAndErrors() {
 }
 
 async function testSessionIsolation() {
-  console.log("\n[4/4] Testing parallel multi-session isolation...");
+  console.log("\n[4/5] Testing parallel multi-session isolation...");
   const makeStart = (sid, bal) =>
     postDecide({
       session_id: sid,
@@ -278,6 +278,179 @@ async function testSessionIsolation() {
   console.log("  Sessions isolated cleanly (A balance_after=4000, B balance_after=17000)");
 }
 
+async function testReport1BugRegressions() {
+  console.log("\n[5/5] Testing BUG-07 (huge seq 9999999999999), BUG-01 (beneficiary_add), and BUG-06 (empty contains_any)...");
+
+  // 1) BUG-07: huge seq gap skip without hang/crash
+  const sidHuge = `HUGE-${Date.now()}`;
+  const startHuge = await postDecide({
+    session_id: sidHuge,
+    seq: 1,
+    type: "SESSION_START",
+    ts: "2026-12-10T22:00:00+06:00",
+    received_at: "2026-12-10T22:00:00+06:00",
+    config: {
+      night_start: "2026-12-10T22:00:00+06:00",
+      night_end: "2026-12-11T04:00:00+06:00",
+      hold_capacity_per_hour: 5,
+      gap_timeout_ms: 1500,
+      accounts: [{ account_id: "A-HUGE", customer_id: "C-HUGE", balance: 10000 }],
+      rules: { version: "H-1", default: { decision: "APPROVE", reason: "NONE" }, rules: [] },
+    },
+  });
+  assert.equal(startHuge.status, 200);
+
+  const loginHuge = await postDecide({
+    session_id: sidHuge,
+    seq: 9999999999999,
+    type: "LOGIN",
+    ts: "2026-12-10T22:05:00+06:00",
+    received_at: "2026-12-10T22:05:00+06:00",
+    customer: {
+      id: "C-HUGE",
+      segment: "GENERAL",
+      age_band: "26-35",
+      account_age_days: 100,
+      last_active_days: 1,
+      avg_monthly_out: 10000,
+      home_geo: "Dhaka",
+    },
+    device_id: "D-1",
+    geo: "Dhaka",
+    success: true,
+  });
+  assert.equal(loginHuge.status, 200);
+  assert.equal(loginHuge.body.decision, "ACK");
+  assert.ok(loginHuge.ms >= 1400 && loginHuge.ms < 4500, `Expected ~1.5s gap skip, got ${loginHuge.ms}ms`);
+
+  const stale2 = await postDecide({
+    session_id: sidHuge,
+    seq: 2,
+    type: "SIM_SWAP",
+    ts: "2026-12-10T22:01:00+06:00",
+    received_at: "2026-12-10T22:01:00+06:00",
+    customer: {
+      id: "C-HUGE",
+      segment: "GENERAL",
+      age_band: "26-35",
+      account_age_days: 100,
+      last_active_days: 1,
+      avg_monthly_out: 10000,
+      home_geo: "Dhaka",
+    },
+  });
+  assert.equal(stale2.status, 409);
+  assert.equal(stale2.body.error, "STALE_SEQ");
+
+  const nextHuge = await postDecide({
+    session_id: sidHuge,
+    seq: 10000000000000,
+    type: "SESSION_END",
+    ts: "2026-12-10T22:06:00+06:00",
+    received_at: "2026-12-10T22:06:00+06:00",
+  });
+  assert.equal(nextHuge.status, 200);
+  assert.equal(nextHuge.body.decision, "ACK");
+
+  // 2) BUG-01 + BUG-06 live E2E
+  const sidRules = `BUGS-${Date.now()}`;
+  const startRules = await postDecide({
+    session_id: sidRules,
+    seq: 1,
+    type: "SESSION_START",
+    ts: "2026-12-10T22:00:00+06:00",
+    received_at: "2026-12-10T22:00:00+06:00",
+    config: {
+      night_start: "2026-12-10T22:00:00+06:00",
+      night_end: "2026-12-11T04:00:00+06:00",
+      hold_capacity_per_hour: 5,
+      gap_timeout_ms: 1500,
+      accounts: [{ account_id: "A-BUG", customer_id: "C-BUG", balance: 100000 }],
+      rules: {
+        version: "BUGS-E2E",
+        default: { decision: "APPROVE", reason: "NONE" },
+        rules: [
+          {
+            id: "B4-BEN",
+            priority: 1,
+            enabled: true,
+            text: "If the full minutes since this customer last added this payee as a beneficiary are 30 or less, decline it as a social engineering scam and don't check any further rules.",
+          },
+          {
+            id: "R-EMPTY-CONTAINS",
+            priority: 2,
+            enabled: true,
+            text: 'If the memo contains any of these, ignoring case: "", hold it for the analysts as a social engineering scam and keep checking the rest.',
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(startRules.status, 200);
+
+  const cust = {
+    id: "C-BUG",
+    segment: "GENERAL",
+    age_band: "26-35",
+    account_age_days: 100,
+    last_active_days: 1,
+    avg_monthly_out: 10000,
+    home_geo: "Dhaka",
+  };
+
+  const benAdd = await postDecide({
+    session_id: sidRules,
+    seq: 2,
+    type: "BENEFICIARY_ADD",
+    ts: "2026-12-10T22:05:00+06:00",
+    received_at: "2026-12-10T22:05:00+06:00",
+    customer: cust,
+    beneficiary: { account_id: "X-BEN-1", bank: "DBBL", name: "Payee" },
+  });
+  assert.equal(benAdd.status, 200);
+
+  const txBen = await postDecide({
+    session_id: sidRules,
+    seq: 3,
+    type: "TRANSFER",
+    ts: "2026-12-10T22:25:00+06:00",
+    received_at: "2026-12-10T22:25:00+06:00",
+    customer: cust,
+    account_id: "A-BUG",
+    amount: 5000,
+    rail: "NPSB",
+    device_id: "D-1",
+    geo: "Dhaka",
+    counterparty: { account_id: "X-BEN-1", bank: "DBBL", name: "Payee", first_seen: null },
+    memo: "ok",
+  });
+  assert.equal(txBen.status, 200);
+  assert.equal(txBen.body.decision, "DECLINE");
+  assert.deepEqual(txBen.body.matched_rules, ["B4-BEN"]);
+  assert.equal(txBen.body.facts["counterparty.mins_since_beneficiary_add"], 20);
+
+  const txEmptyOk = await postDecide({
+    session_id: sidRules,
+    seq: 4,
+    type: "TRANSFER",
+    ts: "2026-12-10T22:26:00+06:00",
+    received_at: "2026-12-10T22:26:00+06:00",
+    customer: cust,
+    account_id: "A-BUG",
+    amount: 1000,
+    rail: "NPSB",
+    device_id: "D-1",
+    geo: "Dhaka",
+    counterparty: { account_id: "X-OTHER", bank: "DBBL", name: "Other", first_seen: null },
+    memo: "",
+  });
+  assert.equal(txEmptyOk.status, 200);
+  assert.equal(txEmptyOk.body.decision, "HOLD");
+  assert.deepEqual(txEmptyOk.body.matched_rules, ["R-EMPTY-CONTAINS"]);
+
+  console.log("  BUG-07 huge seq gap skip, BUG-01 beneficiary_add, and BUG-06 empty contains_any all passed!");
+}
+
 async function main() {
   await waitForHealth();
   console.log(`Health check OK at ${BASE_URL}/health`);
@@ -285,6 +458,7 @@ async function main() {
   await testConcurrencyBurst();
   await testGapTimeoutIdempotencyAndErrors();
   await testSessionIsolation();
+  await testReport1BugRegressions();
   console.log("\nALL E2E CHECKS PASSED!");
 }
 

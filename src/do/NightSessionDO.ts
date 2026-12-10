@@ -324,31 +324,28 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
   }
 
   private enqueueGapSkip(targetGapSeq: number): void {
-    this.processChain = this.processChain.then(async () => {
-      if (this.nextSeq === targetGapSeq && !this.pendingBySeq.has(targetGapSeq)) {
-        // Find lowest pending seq above nextSeq; skip missing seq(s) up to it
-        let minPending = Number.MAX_SAFE_INTEGER;
-        for (const seq of this.pendingBySeq.keys()) {
-          if (seq > this.nextSeq && seq < minPending) minPending = seq;
-        }
-        if (minPending !== Number.MAX_SAFE_INTEGER) {
-          this.ctx.storage.transactionSync(() => {
-            for (let s = this.nextSeq; s < minPending; s++) {
-              if (!this.responses.has(s) && !this.skippedSeqs.has(s)) {
-                this.skippedSeqs.add(s);
-                this.ctx.storage.sql.exec(
-                  "INSERT OR IGNORE INTO skipped_seqs (seq) VALUES (?)",
-                  s
-                );
-              }
+    this.processChain = this.processChain
+      .then(async () => {
+        if (this.nextSeq === targetGapSeq && !this.pendingBySeq.has(targetGapSeq)) {
+          // Find lowest pending seq above nextSeq and advance nextSeq in O(1)
+          let minPending: number | null = null;
+          for (const seq of this.pendingBySeq.keys()) {
+            if (seq > this.nextSeq && (minPending === null || seq < minPending)) {
+              minPending = seq;
             }
-            this.setNextSeq(minPending);
-          });
+          }
+          if (minPending !== null) {
+            this.ctx.storage.transactionSync(() => {
+              this.setNextSeq(minPending);
+            });
+          }
+          await this.drainReadySlots();
         }
-        await this.drainReadySlots();
-      }
-      this.ensureGapTimer();
-    });
+        this.ensureGapTimer();
+      })
+      .catch((err) => {
+        console.error("NightSessionDO enqueueGapSkip error:", err);
+      });
   }
 
   private async drainReadySlots(): Promise<void> {
@@ -361,6 +358,9 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
       try {
         const result = await this.executeSlotInTurn(slot);
         slot.resolve(result);
+      } catch (err) {
+        console.error("NightSessionDO executeSlotInTurn error:", err);
+        slot.resolve(errResult(400, "INVALID_FIELD"));
       } finally {
         this.inFlightBySeq.delete(slot.seq);
       }
@@ -681,7 +681,11 @@ export class NightSessionDO extends DurableObject<WorkerEnv> {
 
     if (event.seq === this.nextSeq) {
       this.clearGapTimer();
-      this.processChain = this.processChain.then(() => this.drainReadySlots());
+      this.processChain = this.processChain
+        .then(() => this.drainReadySlots())
+        .catch((err) => {
+          console.error("NightSessionDO decide processChain error:", err);
+        });
     } else {
       this.ensureGapTimer();
     }

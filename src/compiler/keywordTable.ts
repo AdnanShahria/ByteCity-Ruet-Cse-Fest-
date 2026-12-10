@@ -488,11 +488,11 @@ CRITICAL COMPILER RULES:
    - "lte": "X or less", "no more than X"
    - "in": "is one of: ..." (for "one of an empty list of values, which is never true" => "op": "in", "value": [])
    - "not_in": "is none of: ...", "is none of these: ..." — ALSO for a single element! e.g. "is none of these: \"BD\"" => {"op":"not_in","value":["BD"]}; for "none of an empty list of values" => {"op":"not_in","value":[]}
-   - "contains_any": "contains any of these, ignoring case: ..." (array of strings, exact case/spacing/Bangla kept)
+   - "contains_any": "contains any of these, ignoring case: ..." (array of strings, exact case/spacing/Bangla kept). IMPORTANT: if the text says 'contains any of these, ignoring case: ""' (an empty quoted string), you MUST emit "value": [""] (an array with one empty string element ""), NEVER "value": []! ONLY emit "value": [] when the text literally says "an empty list".
    - "is_missing": "is missing or null" (set "value": null)
 3. Strict Types & Numbers:
    - Booleans are true/false, numbers are integers (may exceed 32-bit, or be negative like -5), strings in quotes.
-   - If the text explicitly specifies a mismatched type (e.g. "equals the number 1" for a boolean fact, or "equals the string \\"7000\\"" for a number fact), preserve that exact literal type (1 or "7000").
+   - If the text explicitly specifies a mismatched type (e.g. "equals the number 1", "equals the number 0", or "equals the string \\"7000\\""), even on long boolean descriptions like "whether this is a transfer to a payee the customer has never paid before equals the number 1", you MUST preserve that exact JSON literal type (integer 1 or 0, NEVER boolean true/false; or string "7000", NEVER integer 7000).
    - Published enum phrases map to exact enum strings:
      * segment: "elderly customers" -> "ELDERLY", "students" -> "STUDENT", "salaried" -> "SALARIED", "business" -> "BUSINESS", "expat family" -> "EXPAT_FAMILY", "general" -> "GENERAL"
      * age_band: "aged 18 to 25" -> "18-25", "aged 26 to 35" -> "26-35", "aged 36 to 45" -> "36-45", "aged 46 to 59" -> "46-59", "aged 60 or more" -> "60+"
@@ -594,11 +594,22 @@ Features (f.* - EXACT names and windows only):
 NOTE ON "outgoing payments (transfers, MFS cash-outs, card payments or bill payments)" IN 30m SUM:
 - If text says "earlier" / "before this event" and current does NOT count => f.out_sum_30m
 - If text says "including this one" / "including the current event" => f.out_sum_30m_inc
-NOTE ON DISTINCT SENDERS TO PAYEE:
-- "payers" in 60m where current does NOT count => f.payers_60m
-- "senders" in 60m where current ALSO counts => f.senders_to_cp_60m
-- "senders" in 30m where current ALSO counts => f.cp_senders_30m
-- "senders" in 15m where current ALSO counts => f.senders_15m
+NOTE ON DISTINCT SENDERS TO PAYEE (distinct event.account_id among transfers to same counterparty.account_id):
+- 60m where current does NOT count ("not counting the current event", "does not count", or "payers") => f.payers_60m
+- 60m where current ALSO counts ("including the current event", "also counts", or "senders" in 60m) => f.senders_to_cp_60m
+- 30m where current ALSO counts => f.cp_senders_30m
+- 15m where current ALSO counts => f.senders_15m
+
+=== CRITICAL NAMING TRAPS ===
+- Minutes since this customer last added this payee as a beneficiary => ALWAYS counterparty.mins_since_beneficiary_add (NEVER f.mins_since_beneficiary_add, NEVER event.counterparty.mins_since_beneficiary_add).
+- Built-in facts (counterparty.is_new, counterparty.first_seen_days, counterparty.confirmed_fraud, counterparty.mins_since_beneficiary_add, account.balance, txn.hour, txn.geo_is_home, txn.amount_pct_of_monthly_avg) NEVER have an event. or f. prefix!
+- Earlier failed logins of the SAME CUSTOMER in 25 minutes => ALWAYS f.failed_25m (NEVER f.failed_logins_25m; f.failed_logins_{N}m is ONLY for N=20,30,45,60).
+- Earlier failed logins of the SAME DEVICE (device_id) in 30 minutes => ALWAYS f.dev_fail_30m (NOT f.failed_logins_30m, which is keyed by customer.id!).
+- Count of earlier outgoing payments in 60m => ALWAYS f.out_cnt_60m (NEVER f.out_count_60m).
+- Card payment counts by card_id: 5m => f.card_cnt_5m, 10m => f.card_count_10m, 15m => f.card_txn_15m, 30m => f.card_30m.
+- Count of earlier card payments of the same card whose amount is <= 100 ("at most 100", "100 Taka or less", "no more than 100", "small card payments of 100 Taka or less") in 10 minutes => f.small_card_10m.
+- Sum of earlier transfers of the same account to new payees ("payees never paid before", "payee first_seen is missing or null") in 90 minutes => f.out_new_sum_90m.
+- 'contains any of these, ignoring case: ""' => "op": "contains_any", "value": [""] (NEVER []). Only use [] when text says "an empty list".
 
 === EXAMPLES ===
 Example 1:
@@ -610,4 +621,19 @@ Example 2:
 Text: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
 Output:
 {"when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"then":{"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false},"stop":false}
+
+Example 3:
+Text: "If the full minutes since this customer last added this payee as a beneficiary are 30 or less, and the number of earlier failed logins on the same device in the 30 minutes before this event is 1 or more, decline it as a social engineering scam and don't check any further rules."
+Output:
+{"when":{"all":[{"fact":"counterparty.mins_since_beneficiary_add","op":"lte","value":30},{"fact":"f.dev_fail_30m","op":"gte","value":1}]},"then":{"decision":"DECLINE","reason":"SOCIAL_ENGINEERING_SCAM","freeze":false},"stop":true}
+
+Example 4:
+Text: "If the customer failed to log in 1 or more times in the 25 minutes before this event, or the number of earlier card payments of the same card whose amount is at most 100 in the 10 minutes before this event is 2 or more, or the total amount of earlier transfers of the same account to payees never paid before in the 90 minutes before this event is 10000 or more, hold it for the analysts as card testing and keep checking the rest."
+Output:
+{"when":{"any":[{"fact":"f.failed_25m","op":"gte","value":1},{"fact":"f.small_card_10m","op":"gte","value":2},{"fact":"f.out_new_sum_90m","op":"gte","value":10000}]},"then":{"decision":"HOLD","reason":"CARD_TESTING","freeze":false},"stop":false}
+
+Example 5:
+Text: "If whether this is a transfer to a payee the customer has never paid before equals the number 1, or the memo contains any of these, ignoring case: \"\", hold it for the analysts as mule activity and keep checking the rest."
+Output:
+{"when":{"any":[{"fact":"counterparty.is_new","op":"eq","value":1},{"fact":"event.memo","op":"contains_any","value":[""]}]},"then":{"decision":"HOLD","reason":"MULE_ACTIVITY","freeze":false},"stop":false}
 `.trim();

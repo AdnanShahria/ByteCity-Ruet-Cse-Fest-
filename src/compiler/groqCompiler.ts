@@ -73,8 +73,244 @@ const ALLOWED_EVENT_FIELDS = new Set<string>([
 // Module-level L1 cache inside isolate
 const l1RuleCache = new Map<string, CompiledRuleBody>();
 
+const COMPILER_CACHE_VERSION = "nw-compiler-v2:";
+const MAX_COMPILE_CONCURRENCY = 6;
+
+/**
+ * Unambiguous canonical aliases for exact-same-window/meaning misnamed facts
+ * occasionally emitted by LLMs (e.g. wrong prefix or slight count/cnt spelling).
+ * Never alias non-existent windows (like f.out_count_12m) so unknown concepts remain missing.
+ */
+export const FACT_ALIAS_MAP: Record<string, string> = {
+  "f.mins_since_beneficiary_add": "counterparty.mins_since_beneficiary_add",
+  "event.counterparty.mins_since_beneficiary_add": "counterparty.mins_since_beneficiary_add",
+  "event.counterparty.is_new": "counterparty.is_new",
+  "f.counterparty.is_new": "counterparty.is_new",
+  "event.counterparty.first_seen_days": "counterparty.first_seen_days",
+  "event.counterparty.confirmed_fraud": "counterparty.confirmed_fraud",
+  "event.account.balance": "account.balance",
+  "event.txn.hour": "txn.hour",
+  "event.txn.geo_is_home": "txn.geo_is_home",
+  "event.txn.amount_pct_of_monthly_avg": "txn.amount_pct_of_monthly_avg",
+  "f.failed_logins_25m": "f.failed_25m",
+  "f.dev_failed_logins_30m": "f.dev_fail_30m",
+  "f.device_fail_30m": "f.dev_fail_30m",
+  "f.device_failed_logins_30m": "f.dev_fail_30m",
+  "f.out_count_60m": "f.out_cnt_60m",
+  "f.card_count_5m": "f.card_cnt_5m",
+  "f.card_txn_5m": "f.card_cnt_5m",
+  "f.card_5m": "f.card_cnt_5m",
+  "f.card_cnt_10m": "f.card_count_10m",
+  "f.card_txn_10m": "f.card_count_10m",
+  "f.card_10m": "f.card_count_10m",
+  "f.card_count_15m": "f.card_txn_15m",
+  "f.card_cnt_15m": "f.card_txn_15m",
+  "f.card_15m": "f.card_txn_15m",
+  "f.card_count_30m": "f.card_30m",
+  "f.card_cnt_30m": "f.card_30m",
+  "f.card_txn_30m": "f.card_30m",
+  "f.small_card_count_10m": "f.small_card_10m",
+  "f.small_card_cnt_10m": "f.small_card_10m",
+  "f.small_card_txn_10m": "f.small_card_10m",
+  "f.out_new_90m": "f.out_new_sum_90m",
+  "f.new_out_sum_90m": "f.out_new_sum_90m",
+  "f.transfer_new_sum_90m": "f.out_new_sum_90m",
+  "f.mins_since_failed_login": "f.mins_since_fail",
+  "f.mins_since_password_reset": "f.mins_since_reset",
+  "f.mins_since_outgoing": "f.mins_since_out",
+};
+
 function isPlainObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Normalizes unambiguous fact aliases in place across a raw condition AST.
+ */
+export function normalizeConditionAliases(node: unknown): void {
+  if (!isPlainObj(node)) return;
+  if ("all" in node && Array.isArray(node["all"])) {
+    for (const child of node["all"]) normalizeConditionAliases(child);
+    return;
+  }
+  if ("any" in node && Array.isArray(node["any"])) {
+    for (const child of node["any"]) normalizeConditionAliases(child);
+    return;
+  }
+  if ("not" in node) {
+    normalizeConditionAliases(node["not"]);
+    return;
+  }
+  if ("fact" in node && typeof node["fact"] === "string") {
+    const mapped = FACT_ALIAS_MAP[node["fact"]];
+    if (mapped) {
+      node["fact"] = mapped;
+    }
+  }
+}
+
+function collectConditionLeaves(
+  node: ConditionNode,
+  out: Array<{ fact: string; op: Operator; value: unknown }>
+): void {
+  if ("all" in node) {
+    for (const child of node.all) collectConditionLeaves(child, out);
+  } else if ("any" in node) {
+    for (const child of node.any) collectConditionLeaves(child, out);
+  } else if ("not" in node) {
+    collectConditionLeaves(node.not, out);
+  } else {
+    out.push(node);
+  }
+}
+
+/**
+ * Repairs the LLM quirk where `contains any of these, ignoring case: ""`
+ * (or single-element `""` in/not_in) is compiled as `[]` instead of `[""]`.
+ */
+export function repairEmptyStringListQuirk(node: ConditionNode, ruleText: string): void {
+  if ("all" in node) {
+    for (const child of node.all) repairEmptyStringListQuirk(child, ruleText);
+    return;
+  }
+  if ("any" in node) {
+    for (const child of node.any) repairEmptyStringListQuirk(child, ruleText);
+    return;
+  }
+  if ("not" in node) {
+    repairEmptyStringListQuirk(node.not, ruleText);
+    return;
+  }
+
+  if (!Array.isArray(node.value) || node.value.length > 0) return;
+
+  if (
+    node.op === "contains_any" &&
+    /contains\s+any\s+of\s+these[^.]*""/i.test(ruleText) &&
+    !/contains\s+any\s+of\s+an\s+empty\s+list/i.test(ruleText)
+  ) {
+    node.value = [""];
+    return;
+  }
+
+  if (
+    (node.op === "in" || node.op === "not_in") &&
+    !/\bempty\s+list\b/i.test(ruleText) &&
+    /(?:one|none)\s+of(?:\s+these)?:\s*""/i.test(ruleText)
+  ) {
+    node.value = [""];
+  }
+}
+
+function leafHasExactValue(
+  leaves: ReadonlyArray<{ fact: string; op: Operator; value: unknown }>,
+  expected: number | string
+): boolean {
+  for (const leaf of leaves) {
+    if (typeof leaf.value === typeof expected && leaf.value === expected) {
+      return true;
+    }
+    if (Array.isArray(leaf.value)) {
+      for (const item of leaf.value) {
+        if (typeof item === typeof expected && item === expected) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates key semantic invariants of a compiled rule against the source English text
+ * so known LLM traps are caught on the primary attempt and corrected in fallback.
+ */
+export function validateSemanticsAgainstText(
+  body: CompiledRuleBody,
+  ruleText: string
+): string | null {
+  const leaves: Array<{ fact: string; op: Operator; value: unknown }> = [];
+  collectConditionLeaves(body.when, leaves);
+
+  const hasFact = (name: string) => leaves.some((l) => l.fact === name);
+
+  // BUG-02: Device-scoped 30m failed logins must map to f.dev_fail_30m, not f.failed_logins_30m
+  if (
+    hasFact("f.failed_logins_30m") &&
+    !hasFact("f.dev_fail_30m") &&
+    /(?:failed\s+logins?[^.]{0,80}same\s+device|logins?\s*(?:\(LOGIN\)\s*)?(?:on|of|from)\s+(?:the\s+)?same\s+device[^.]{0,80}(?:failed|success\s+equals\s+false)|same\s+device[^.]{0,80}failed\s+logins?)/i.test(
+      ruleText
+    )
+  ) {
+    return "Rule asks for failed logins on the same device in 30 minutes: use 'f.dev_fail_30m', NOT 'f.failed_logins_30m'.";
+  }
+
+  // BUG-05: Strict typed literals ("the number N", "the string \"S\"")
+  const numRe = /\bthe\s+number\s+(-?\d+)\b/gi;
+  let numMatch: RegExpExecArray | null;
+  while ((numMatch = numRe.exec(ruleText)) !== null) {
+    const expectedNum = Number(numMatch[1]);
+    if (!leafHasExactValue(leaves, expectedNum)) {
+      return `Text specifies 'the number ${expectedNum}', so the compiled condition must use JSON number ${expectedNum} (never boolean true/false or a string).`;
+    }
+  }
+
+  const strRe = /\bthe\s+string\s+"([^"]*)"/gi;
+  let strMatch: RegExpExecArray | null;
+  while ((strMatch = strRe.exec(ruleText)) !== null) {
+    const expectedStr = strMatch[1]!;
+    if (!leafHasExactValue(leaves, expectedStr)) {
+      return `Text specifies 'the string "${expectedStr}"', so the compiled condition must use JSON string "${expectedStr}".`;
+    }
+  }
+
+  // Safety net if AST fell back to any unrecognized/unknown fact
+  if (
+    /\bbeneficiary\b/i.test(ruleText) &&
+    /\bminutes?\b/i.test(ruleText) &&
+    !hasFact("counterparty.mins_since_beneficiary_add")
+  ) {
+    return "Minutes since customer last added this payee as a beneficiary must use built-in fact 'counterparty.mins_since_beneficiary_add'.";
+  }
+
+  if (
+    /\b25\s+minutes?\b/i.test(ruleText) &&
+    /\blog\s*in/i.test(ruleText) &&
+    /(?:\bfail|success\s+equals\s+false)/i.test(ruleText) &&
+    !hasFact("f.failed_25m")
+  ) {
+    return "Customer failed logins in 25 minutes must use feature 'f.failed_25m'.";
+  }
+
+  if (
+    /\b10\s+minutes?\b/i.test(ruleText) &&
+    /\bcard\b/i.test(ruleText) &&
+    /\b100\b/.test(ruleText) &&
+    !hasFact("f.small_card_10m")
+  ) {
+    return "Small card payments (amount <= 100) of the same card in 10 minutes must use feature 'f.small_card_10m'.";
+  }
+
+  if (
+    /\b90\s+minutes?\b/i.test(ruleText) &&
+    /\btransfer/i.test(ruleText) &&
+    /(?:never\s+paid\s+before|first_seen\s+is\s+missing|new\s+payee)/i.test(ruleText) &&
+    !hasFact("f.out_new_sum_90m")
+  ) {
+    return "Sum of earlier transfers of the same account to new payees in 90 minutes must use feature 'f.out_new_sum_90m'.";
+  }
+
+  if (
+    /\b60\s+minutes?\b/i.test(ruleText) &&
+    /\b(?:different|distinct)\b/i.test(ruleText) &&
+    /\bpayee\b/i.test(ruleText) &&
+    /(?:not\s+counting|does\s+not\s+count|doesn't\s+count)/i.test(ruleText) &&
+    !hasFact("f.payers_60m")
+  ) {
+    return "Distinct accounts transferring to the same payee in 60 minutes (current event does NOT count) must use feature 'f.payers_60m'.";
+  }
+
+  return null;
 }
 
 function validateCondition(
@@ -84,6 +320,15 @@ function validateCondition(
 ): string | null {
   if (depth > 8) return "Condition nesting too deep";
   if (!isPlainObj(node)) return "Condition node must be an object";
+
+  const nodeKinds =
+    ("all" in node ? 1 : 0) +
+    ("any" in node ? 1 : 0) +
+    ("not" in node ? 1 : 0) +
+    ("fact" in node ? 1 : 0);
+  if (nodeKinds > 1) {
+    return "Condition node must have exactly one of 'all', 'any', 'not', or 'fact'";
+  }
 
   if ("all" in node) {
     if (!Array.isArray(node["all"])) return "'all' must be an array";
@@ -183,6 +428,8 @@ export function validateCompiledRuleBody(
 ): { ok: true; body: CompiledRuleBody } | { ok: false; error: string } {
   if (!isPlainObj(raw)) return { ok: false, error: "Compiled rule must be a JSON object" };
 
+  normalizeConditionAliases(raw["when"]);
+
   const condErr = validateCondition(raw["when"], 1, allowUnknownPrefixes);
   if (condErr) return { ok: false, error: condErr };
 
@@ -220,6 +467,39 @@ export function validateCompiledRuleBody(
   };
 }
 
+async function fetchGroqWithRetry(
+  apiKey: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number
+): Promise<Response> {
+  const deadline = Date.now() + timeoutMs;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 100) {
+      throw new Error("Groq request budget exhausted");
+    }
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(remaining),
+    });
+
+    if (res.ok) return res;
+
+    const retryable = res.status === 429 || res.status >= 500;
+    const errText = await res.text().catch(() => "");
+    if (!retryable || attempt === 1 || deadline - Date.now() <= 500) {
+      throw new Error(`Groq HTTP ${res.status}: ${errText.slice(0, 300)}`);
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error("Groq request failed after retry");
+}
+
 async function callGroqCompile(
   apiKey: string,
   model: string,
@@ -248,20 +528,7 @@ async function callGroqCompile(
     payload["reasoning_effort"] = "none";
   }
 
-  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Groq HTTP ${res.status}: ${errText.slice(0, 300)}`);
-  }
+  const res = await fetchGroqWithRetry(apiKey, payload, timeoutMs);
 
   const json = (await res.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
@@ -278,16 +545,30 @@ async function callGroqCompile(
     throw new Error(`Groq returned invalid JSON: ${content.slice(0, 200)}`);
   }
 
+  let body: CompiledRuleBody;
   const validated = validateCompiledRuleBody(parsed, false);
-  if (!validated.ok) {
-    if (allowUnknownPrefixesFallback) {
-      const relaxed = validateCompiledRuleBody(parsed, true);
-      if (relaxed.ok) return relaxed.body;
+  if (validated.ok) {
+    body = validated.body;
+  } else if (allowUnknownPrefixesFallback) {
+    const relaxed = validateCompiledRuleBody(parsed, true);
+    if (!relaxed.ok) {
+      throw new Error(relaxed.error);
     }
+    body = relaxed.body;
+  } else {
     throw new Error(validated.error);
   }
 
-  return validated.body;
+  repairEmptyStringListQuirk(body.when, ruleText);
+
+  if (!allowUnknownPrefixesFallback) {
+    const semanticErr = validateSemanticsAgainstText(body, ruleText);
+    if (semanticErr) {
+      throw new Error(semanticErr);
+    }
+  }
+
+  return body;
 }
 
 export interface CompileOptions {
@@ -301,7 +582,7 @@ async function compileSingleRule(
   rule: RawRuleInput,
   opts: CompileOptions
 ): Promise<CompiledRule> {
-  const textHash = await sha256Hex(rule.text);
+  const textHash = await sha256Hex(COMPILER_CACHE_VERSION + rule.text);
 
   const l1 = l1RuleCache.get(textHash);
   if (l1) {
@@ -356,15 +637,25 @@ async function compileSingleRule(
 }
 
 /**
- * Compiles all enabled rules in a ruleset in parallel using L1/L2 cache + Groq Structured Output.
+ * Compiles all enabled rules in a ruleset with bounded concurrency using L1/L2 cache + Groq Structured Output.
  */
 export async function compileRuleset(
   ruleset: RulesetInput,
   opts: CompileOptions
 ): Promise<CompiledRuleset> {
   const enabledRules = ruleset.rules.filter((r) => r.enabled);
-  const compiledEnabled = await Promise.all(
-    enabledRules.map((rule) => compileSingleRule(rule, opts))
+  const compiledEnabled = new Array<CompiledRule>(enabledRules.length);
+  let nextIdx = 0;
+
+  const workerCount = Math.min(MAX_COMPILE_CONCURRENCY, enabledRules.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= enabledRules.length) break;
+        compiledEnabled[idx] = await compileSingleRule(enabledRules[idx]!, opts);
+      }
+    })
   );
 
   return {

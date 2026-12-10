@@ -95,7 +95,7 @@ function checkRequiredInt(
     return fail("MISSING_FIELD");
   }
   const val = obj[key];
-  if (typeof val !== "number" || !Number.isInteger(val) || val < minValue) {
+  if (typeof val !== "number" || !Number.isSafeInteger(val) || val < minValue) {
     return fail("INVALID_FIELD");
   }
   return null;
@@ -194,6 +194,9 @@ export function validateRawEvent(body: unknown): ValidationResult {
 
   const seqErr = checkRequiredInt(body, "seq", 1);
   if (seqErr) return seqErr;
+  if ((body["seq"] as number) >= Number.MAX_SAFE_INTEGER) {
+    return fail("INVALID_FIELD");
+  }
 
   if (!("type" in body) || body["type"] === null || body["type"] === undefined) {
     return fail("MISSING_FIELD");
